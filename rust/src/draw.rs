@@ -30,7 +30,7 @@ pub fn gray(v: f64) -> Retained<NSColor> {
 }
 pub struct Painter {
     chrome: Option<Retained<NSGradient>>,
-    heat_colors: [Option<Retained<NSColor>>; 256],
+    heat_colors: HashMap<(u8, u8), Retained<NSColor>>,
     image_order: VecDeque<String>,
     pub fonts: HashMap<(u16, bool), Retained<NSFont>>,
     pub images: HashMap<String, Retained<NSImage>>,
@@ -46,7 +46,7 @@ impl Painter {
                 &rgb(0.937, 0.953, 0.973),
                 &rgb(0.902, 0.953, 0.949),
             ),
-            heat_colors: std::array::from_fn(|_| None),
+            heat_colors: HashMap::new(),
             image_order: VecDeque::new(),
             fonts: HashMap::new(),
             images: HashMap::new(),
@@ -859,22 +859,23 @@ fn paint_value(
     column: &Column,
     frame: NSRect,
     fg: &NSColor,
+    background: f64,
 ) {
     let NSPoint { x, y } = frame.origin;
     let value = if matches!(s.page, 0 | 4) && column.numeric {
         let cell = MetricCell::new(s, row, &column.key);
         if let Some(alpha) = cell.heat {
-            let color = p.heat_colors[usize::from(alpha)].get_or_insert_with(|| {
-                NSColor::colorWithSRGBRed_green_blue_alpha(
-                    0.10,
-                    0.58,
-                    0.88,
-                    f64::from(alpha) / 255.,
-                )
+            let shade = (background * 100.).round() as u8;
+            let color = p.heat_colors.entry((shade, alpha)).or_insert_with(|| {
+                let opacity = f64::from(alpha) / 255.;
+                let blend = |channel: f64| background + (channel - background) * opacity;
+                rgb(blend(0.10), blend(0.58), blend(0.88))
             });
             color.setFill();
-            NSBezierPath::fillRect(frame);
+        } else {
+            gray(background).setFill();
         }
+        NSBezierPath::fillRect(frame);
         std::borrow::Cow::Owned(cell.text)
     } else {
         s.row_value(row, &column.key)
@@ -921,10 +922,9 @@ fn paint_metric_patch(p: &mut Painter, s: &State, area: NSRect) -> bool {
     };
     let selected = s.selected.as_ref() == Some(&row.id) || s.selections.contains(&row.id);
     let hover = matches!(&s.hover, Action::Select(id) if id == &row.id);
-    gray(row_background(s.prefs.dark, selected, hover)).setFill();
-    NSBezierPath::fillRect(area);
+    let background = row_background(s.prefs.dark, selected, hover);
     let fg = gray(if s.prefs.dark { 0.94 } else { 0.08 });
-    paint_value(p, s, row, column, frame, &fg);
+    paint_value(p, s, row, column, frame, &fg, background);
     let edge = frame.origin.x + frame.size.width;
     if edge <= s.width - 15. {
         let rule = gray(if s.prefs.dark { 0.25 } else { 0.89 });
@@ -1201,7 +1201,15 @@ fn table(p: &mut Painter, s: &mut State, metrics_view: Option<&dyn Fn(NSRect) ->
                     false,
                 );
             } else {
-                paint_value(p, s, row, c, rect(x, y, c.width, rh), &fg);
+                paint_value(
+                    p,
+                    s,
+                    row,
+                    c,
+                    rect(x, y, c.width, rh),
+                    &fg,
+                    row_background(dark, selected, hover),
+                );
             }
             x += c.width;
         }

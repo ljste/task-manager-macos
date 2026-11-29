@@ -619,7 +619,6 @@ impl Sampler {
             ..Default::default()
         };
         let mut candidates = Vec::new();
-        let mut focus = None;
         for (i, p) in processes.iter().enumerate() {
             let reading = self.previous[&p.raw.identity()].private;
             if reading.source != private_memory::Source::Native {
@@ -628,23 +627,14 @@ impl Sampler {
                 }
                 continue;
             }
-            let focused = self.memory_focus.contains(&p.raw.pid);
-            if full || reading.needs_first_read(now) {
+            if full || reading.checked.is_none() {
                 batch.immediate.push(private_memory::Job::from(p));
-            } else if let Some(score) = reading.priority(now, p.raw.memory, focused, oldest_first) {
-                if focused && focus.is_none_or(|best| (score, i) > best) {
-                    focus = Some((score, i));
-                }
-                if self.memory_credit_seconds > 0. {
-                    candidates.push((score, i));
+            } else if self.memory_credit_seconds > 0. {
+                let focused = self.memory_focus.contains(&p.raw.pid);
+                if let Some(score) = reading.priority(now, p.raw.memory, focused, oldest_first) {
+                    candidates.push((focused && !oldest_first, score, i));
                 }
             }
-        }
-        // New processes and one member of the selected group bypass the background budget.
-        if let Some((_, i)) = focus {
-            batch
-                .immediate
-                .insert(0, private_memory::Job::from(&processes[i]));
         }
         if !candidates.is_empty() {
             candidates.sort_unstable_by(|a, b| b.cmp(a));
@@ -652,8 +642,7 @@ impl Sampler {
             batch.background.extend(
                 candidates
                     .into_iter()
-                    .filter(|c| Some(*c) != focus)
-                    .map(|(_, i)| private_memory::Job::from(&processes[i])),
+                    .map(|(_, _, i)| private_memory::Job::from(&processes[i])),
             );
             self.memory_round = self.memory_round.wrapping_add(1);
         }
@@ -1063,7 +1052,7 @@ mod regression_tests {
         process::{Command, Stdio},
     };
     #[test]
-    fn new_processes_get_private_readings_even_with_no_background_budget() {
+    fn memory_budget_allows_first_readings_and_defers_focused_rechecks() {
         let mut sampler = Sampler {
             memory_credit_seconds: -1.,
             ..Sampler::default()
@@ -1075,10 +1064,12 @@ mod regression_tests {
             .iter()
             .find(|p| p.raw.pid == std::process::id() as i32)
             .unwrap();
-        assert!(sampler.previous[&this.raw.identity()]
-            .private
-            .bytes
-            .is_some());
+        let key = this.raw.identity();
+        let reading = &mut sampler.previous.get_mut(&key).unwrap().private;
+        assert!(reading.bytes.is_some());
+        let checked = Some(Instant::now() - Duration::from_secs(5));
+        reading.checked = checked;
+        sampler.memory_focus.push(this.raw.pid);
 
         let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let snapshot = sampler.sample_with_threads(false);
@@ -1092,6 +1083,7 @@ mod regression_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(reading.is_some());
+        assert_eq!(sampler.previous[&key].private.checked, checked);
     }
 
     #[test]

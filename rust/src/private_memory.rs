@@ -69,12 +69,6 @@ impl Reading {
         }
     }
 
-    pub fn needs_first_read(&self, now: Instant) -> bool {
-        self.checked.is_none_or(|at| {
-            self.transient && now.saturating_duration_since(at) >= Duration::from_secs(1)
-        })
-    }
-
     pub fn priority(
         &self,
         now: Instant,
@@ -82,10 +76,10 @@ impl Reading {
         focused: bool,
         oldest_first: bool,
     ) -> Option<u64> {
-        if self.transient {
-            return None;
-        }
         let age = now.saturating_duration_since(self.checked?);
+        if self.transient {
+            return (age >= Duration::from_secs(1)).then_some(age.as_millis() as u64);
+        }
         let delta = self.rss.abs_diff(rss);
         let recheck = Duration::from_secs(if focused && self.bytes.is_some() {
             1

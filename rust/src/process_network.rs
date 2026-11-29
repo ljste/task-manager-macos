@@ -1,4 +1,4 @@
-use crate::{model::Process, services::command};
+use crate::model::Process;
 use std::{
     collections::HashMap,
     io::{self, Read},
@@ -7,29 +7,27 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-fn nettop_args(samples: &str) -> [&str; 10] {
-    [
-        "-P",
-        "-n",
-        "-x",
-        "-d",
-        "-L",
-        samples,
-        "-s",
-        "1",
-        "-J",
-        "time,bytes_in,bytes_out",
-    ]
-}
-
 struct Source(Child);
 
 impl Source {
     fn open() -> io::Result<Self> {
         let child = Command::new("/usr/bin/nettop")
-            .args(nettop_args("0"))
+            .args([
+                "-c",
+                "-P",
+                "-n",
+                "-x",
+                "-d",
+                "-L",
+                "0",
+                "-s",
+                "1",
+                "-J",
+                "time,bytes_in,bytes_out",
+            ])
             .env("STDBUF1", "L")
-            .stdin(Stdio::null())
+            // nettop polls stdin even in CSV mode. EOF makes it spin between reports.
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
@@ -244,11 +242,27 @@ impl ProcessNetwork {
     }
 
     pub fn sample_once(processes: &mut [Process]) {
-        if let Ok(text) = command("/usr/bin/nettop", &nettop_args("2"), Duration::from_secs(3)) {
-            let mut reports = Reports::default();
-            let wall = unix_now();
-            reports.consume(text.as_bytes(), processes, wall);
-            reports.publish(processes, wall);
+        let mut monitor = Self::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            monitor.sample(processes);
+            let Some(source) = &monitor.source else { break };
+            if monitor.reports.ready(unix_now()) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let fd = source.0.stdout.as_ref().unwrap().as_raw_fd();
+            let mut output = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut output, 1, remaining.as_millis() as i32) } <= 0 {
+                break;
+            }
         }
     }
 
@@ -270,6 +284,29 @@ mod tests {
     use super::*;
     use crate::{model::Sampler, private_memory::MemoryRefresh};
     use std::{net::UdpSocket, thread};
+
+    #[test]
+    fn network_collector_sleeps_between_reports() {
+        let source = Source::open().unwrap();
+        let pid = source.0.id() as i32;
+        let cpu_time = || {
+            let mut process: crate::model::RawProcess = unsafe { std::mem::zeroed() };
+            assert_ne!(
+                unsafe { crate::model::tm_read_process(pid, &mut process) },
+                0
+            );
+            process.stats.cpu_ns
+        };
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        let before = cpu_time();
+        thread::sleep(Duration::from_millis(600));
+        let cpu = Duration::from_nanos(cpu_time() - before);
+        assert!(
+            cpu < start.elapsed() / 4,
+            "collector used {cpu:?} CPU between reports"
+        );
+    }
 
     #[test]
     fn live_udp_transfer_is_attributed_to_its_process() {

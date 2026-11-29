@@ -839,6 +839,7 @@ impl State {
             return std::borrow::Cow::Borrowed(self.row_text(row, key).unwrap_or("–"));
         };
         std::borrow::Cow::Owned(match key {
+            "cpu" if number > 0. && number < 0.05 => "<0.1%".into(),
             "cpu" | "gpu" => format!("{number:0.1}%"),
             "memory" => {
                 if self.memory_percent {

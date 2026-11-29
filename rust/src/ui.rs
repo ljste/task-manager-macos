@@ -468,8 +468,12 @@ mod live_table_tests {
         let mut s = table();
         let before = TableSnapshot::capture(&s);
         s.system.cpu = 0.01;
-        s.rows[0].metrics.cpu = Some(0.000001);
         assert!(before.invalidate_changes(&s, |_| panic!("unchanged appearance")));
+        s.rows[0].metrics.cpu = Some(0.000001);
+        assert_eq!(s.row_value(&s.rows[0], "cpu"), "<0.1%");
+        let mut changed = false;
+        assert!(before.invalidate_changes(&s, |_| changed = true));
+        assert!(changed);
 
         s.rows[0].metrics.cpu = Some(0.04);
         let mut damage = Vec::new();
