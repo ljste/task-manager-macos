@@ -33,6 +33,7 @@ The former Swift implementation remains in `Sources/` and `Tests/` as a historic
 ## Using it
 
 - **Processes / Details:** click a header to sort and reverse it; the selected header has shading and a direction chevron. Resize columns by dragging their edges; use View → Select columns to change visibility. Search names, paths, bundle IDs, PIDs, and owners. Expand app groups with their disclosure arrows. Command-click and Shift-click select multiple rows.
+- **Memory column:** Processes, Details and Users show private resident pages reported by the macOS kernel, including private copy-on-write pages. Shared and compressed pages are excluded. A dash means a reading or a complete group total is unavailable. A background worker measures new processes immediately and publishes readings as they arrive. Subsequent scans prioritize the selection and processes with changing memory use. Press F5 for a fresh reading of all accessible processes.
 - **Process actions:** End task requests termination; More → Force quit terminates immediately. Both confirm and revalidate PID, start time, and owner before signaling. Critical/system/other-user processes and groups containing them are protected. Properties shows identity, path, arguments, open-file count, and available signing information, with scrolling and Copy details.
 - **Performance:** choose CPU, Memory, Disk 0, Network, or GPU 0. Right-click CPU → Change graph to → Logical processors. Kernel overlays, graph summary view, and copying are supported. Double-click a main graph to toggle summary; Escape exits it.
 - **Efficiency mode:** controls the current power source's actual macOS Low Power Mode for the whole Mac. A confirmation explains this scope; macOS asks for administrator authorization. Turning it off restores the saved previous mode, including High Power where supported. Other power-source profiles are preserved. It is not Windows per-process EcoQoS.
@@ -53,7 +54,7 @@ Command-1…8 switches pages; Command-F searches; Command-N runs an application;
 | UI | Rust, objc2, native AppKit; custom Windows-style drawing, native text editing, accessible controls |
 | Processes | libproc, BSD identity checks, Mach CPU-time conversion, bundle metadata |
 | CPU | Mach host and per-processor tick deltas, runtime core counts, sysctl metadata |
-| Memory | Host VM counters, resident process memory, swap usage |
+| Memory | Host VM counters, per-region private resident pages from libproc, swap usage |
 | Disk | Published IOKit block-storage totals, permitted process I/O counters, statfs capacity |
 | Network | BSD counters for active physical interfaces; aggregate send/receive |
 | Services | launchctl inventory and plist metadata; bounded subprocess output/timeouts |

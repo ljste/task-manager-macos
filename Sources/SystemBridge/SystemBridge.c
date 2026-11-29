@@ -97,6 +97,30 @@ static int read_usage(TMProcess *p, struct rusage_info_v2 *usage) {
  return 1;
 }
 
+int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64_t *bytes) {
+ if (pid <= 0) return 0;
+ struct proc_regioninfo region;
+ uint64_t cursor = 0, pages = 0;
+ for (;;) {
+  errno = 0;
+  int size = proc_pidinfo(pid, PROC_PIDREGIONINFO, cursor, &region, sizeof(region));
+  if (size != sizeof(region)) {
+   // XNU ends a region walk with EINVAL. Other failures invalidate the sample.
+   if (size == 0 && errno == EINVAL && cursor != 0) break;
+   return errno == EPERM || errno == EACCES || errno == ESRCH ? 0 : -1;
+  }
+  if (region.pri_address < cursor || !region.pri_size ||
+      region.pri_size > UINT64_MAX - region.pri_address) return -1;
+  pages += region.pri_private_pages_resident;
+  cursor = region.pri_address + region.pri_size;
+ }
+ struct proc_bsdinfo bsd;
+ if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd) ||
+     bsd.pbi_start_tvsec != start_sec || bsd.pbi_start_tvusec != start_usec) return 0;
+ *bytes = pages * (uint64_t)vm_kernel_page_size;
+ return 1;
+}
+
 int tm_read_process(int pid, TMProcess *p) {
  memset(p, 0, sizeof(*p));
  p->pid = pid;

@@ -24,6 +24,8 @@ void tm_username(int uid, char *name, int capacity);
 int tm_processes(TMProcess **out);
 void tm_free(void *p);
 uint64_t tm_ticks_to_ns(uint64_t ticks);
+/* Returns 1 for a reading, 0 for an unavailable process, or -1 for an unstable map. */
+int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64_t *bytes);
 int tm_read_process(int pid, TMProcess *p);
 void tm_system(TMSystem *s);
 int tm_arguments(int pid, char *buffer, int capacity);

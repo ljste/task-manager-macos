@@ -981,6 +981,22 @@ impl Canvas {
                         .as_ref()
                         .is_none_or(|table| !rows_ready && table.selection_changed(&s));
             }
+            if rows_changed && matches!(s.page, 0 | 4 | 5) {
+                let mut feed = s.shared.data.lock().unwrap();
+                feed.memory_focus.clear();
+                let focus = s.current().or_else(|| {
+                    if s.query.is_empty() {
+                        return None;
+                    }
+                    s.rows
+                        .iter()
+                        .find(|row| !row.section && !row.members.is_empty())
+                });
+                if let Some(row) = focus {
+                    feed.memory_focus
+                        .extend(row.members.iter().map(|&i| s.records[i].raw.pid));
+                }
+            }
             if s.last_save.elapsed() > Duration::from_secs(30) {
                 let prefs = s.prefs.clone();
                 let history = s.history.entries.clone();
@@ -1465,9 +1481,9 @@ impl Canvas {
          shared.notify_ui();
      });
  },
- Action::Refresh=>{let mut q=s.shared.data.lock().unwrap();q.refresh=true;q.scan=q.services_visible;s.shared.wake.notify_all();},Action::ResetHistory=>{s.history=Default::default();s.rebuild();},Action::Logical(on)=>s.prefs.logical=on,Action::Kernel=>s.prefs.kernel=!s.prefs.kernel,Action::Summary=>s.summary=!s.summary,Action::GraphOnly=>s.graph_only=!s.graph_only,
+ Action::Refresh=>{let mut q=s.shared.data.lock().unwrap();q.refresh=true;q.full_memory=matches!(s.page,0|4|5);q.scan=q.services_visible;s.shared.wake.notify_all();},Action::ResetHistory=>{s.history=Default::default();s.rebuild();},Action::Logical(on)=>s.prefs.logical=on,Action::Kernel=>s.prefs.kernel=!s.prefs.kernel,Action::Summary=>s.summary=!s.summary,Action::GraphOnly=>s.graph_only=!s.graph_only,
  Action::Copy=>{let text=if s.page==1{format!("{}\nCPU: {:0.1}%\nMemory: {} / {}\nLogical processors: {}",model::cstr(&s.system.raw.brand),s.system.cpu,model::bytes(s.system.used()as f64,s.prefs.binary),model::bytes(s.system.raw.ram as f64,s.prefs.binary),s.system.raw.logical)}else{s.current().map(|r|format!("{}\n{}",r.name,s.columns.iter().map(|c|format!("{}: {}",c.title,s.row_value(r,&c.key))).collect::<Vec<_>>().join("\n"))).unwrap_or_default()};let pb=NSPasteboard::generalPasteboard();pb.clearContents();unsafe{pb.setString_forType(&NSString::from_str(&text),NSPasteboardTypeString);}},
- Action::Properties=>{s.inspector_generation=s.inspector_generation.wrapping_add(1);let generation=s.inspector_generation;s.dialog_scroll=0.;if let Some(r)=s.current().cloned(){if let Some(process)=s.process().cloned(){let shared=s.shared.clone();std::thread::spawn(move||{let message=process_details(&process);shared.deliver(Delivery::Inspector(generation,message));});}let message=if let Some(i)=r.service{let q=&s.services[i];if let Some(item)=q.startup.as_ref().filter(|_|s.page==3){let scope=if item.machine_wide(){"All users on this Mac"}else{"Your account"};let approval=if item.approval_required{"\nmacOS background permission: Approval required"}else if item.bundled(){"\nmacOS manages background permission separately."}else{""};format!("{}\nType: {}\nStartup: {}\nScope: {}{}\nLocation: {}",item.name,item.description(),q.startup_status(),scope,approval,q.path)}else{format!("Name: {}\nStatus: {}\nDomain: {}\nProgram: {}\nConfiguration: {}",q.label,q.status(),q.domain,q.program,q.path)}}else if let Some(p)=s.process(){format!("Name: {}\nPID: {}  Parent PID: {}\nUser: {}  Status: {}\nCPU: {:0.1}%  Memory: {}\nPath: {}",p.info.name,p.raw.pid,p.raw.ppid,p.info.user,p.status(),p.cpu,model::bytes(p.raw.memory as f64,s.prefs.binary),p.info.path)}else{r.name.clone()};s.dialog=Some(Dialog{title:format!("{} Properties",r.name),message,ok:"OK".into(),action:Action::None,input:false});}},
+ Action::Properties=>{s.inspector_generation=s.inspector_generation.wrapping_add(1);let generation=s.inspector_generation;s.dialog_scroll=0.;if let Some(r)=s.current().cloned(){if let Some(process)=s.process().cloned(){let binary=s.prefs.binary;let shared=s.shared.clone();std::thread::spawn(move||{let message=process_details(&process,binary);shared.deliver(Delivery::Inspector(generation,message));});}let message=if let Some(i)=r.service{let q=&s.services[i];if let Some(item)=q.startup.as_ref().filter(|_|s.page==3){let scope=if item.machine_wide(){"All users on this Mac"}else{"Your account"};let approval=if item.approval_required{"\nmacOS background permission: Approval required"}else if item.bundled(){"\nmacOS manages background permission separately."}else{""};format!("{}\nType: {}\nStartup: {}\nScope: {}{}\nLocation: {}",item.name,item.description(),q.startup_status(),scope,approval,q.path)}else{format!("Name: {}\nStatus: {}\nDomain: {}\nProgram: {}\nConfiguration: {}",q.label,q.status(),q.domain,q.program,q.path)}}else if let Some(p)=s.process(){format!("Name: {}\nPID: {}  Parent PID: {}\nUser: {}  Status: {}\nCPU: {:0.1}%  Private resident memory: {}\nPath: {}",p.info.name,p.raw.pid,p.raw.ppid,p.info.user,p.status(),p.cpu,p.private_memory_text(s.prefs.binary),p.info.path)}else{r.name.clone()};s.dialog=Some(Dialog{title:format!("{} Properties",r.name),message,ok:"OK".into(),action:Action::None,input:false});}},
  Action::Reveal=>{let path=s.process().map(|p|p.info.path.clone()).or_else(||s.current().and_then(|r|r.service).map(|i|s.services[i].path.clone()));if let Some(path)=path{std::thread::spawn(move||{let _=services::command("/usr/bin/open",&["-R",&path],Duration::from_secs(5));});}},Action::SearchOnline=>{if let Some(r)=s.current(){let encoded=r.name.bytes().map(|b|if b.is_ascii_alphanumeric()||b==b'-'{(b as char).to_string()}else{format!("%{b:02X}")}).collect::<String>();open_url(&format!("https://www.bing.com/search?q={encoded}"));}},
  Action::GoDetails=>{let pid=s.process().map(|p|p.id()).or_else(||s.current().and_then(|r|r.service).and_then(|i|s.services[i].pid).and_then(|pid|s.records.iter().find(|p|p.raw.pid==pid).map(|p|p.id())));s.set_page(5);s.selected=pid;s.selected_visible();},
  Action::Switch=>{if s.page==2{if let Some(row)=s.current(){let path=row.icon.clone();std::thread::spawn(move||{let _=services::command("/usr/bin/open",&[&path],Duration::from_secs(5));});}}else if let Some(p)=s.process(){if !p.info.app.is_empty(){let path=p.info.app.clone();std::thread::spawn(move||{let _=services::command("/usr/bin/open",&[&path],Duration::from_secs(5));});if s.prefs.minimize{if let Some(w)=self.window(){w.miniaturize(None);}}}}},
@@ -2138,7 +2154,7 @@ impl AXControl {
     }
 }
 
-fn process_details(p: &model::Process) -> String {
+fn process_details(p: &model::Process, binary: bool) -> String {
     let mut arguments = vec![0i8; 32768];
     let mut now: model::RawProcess = unsafe { std::mem::zeroed() };
     let same = unsafe { model::tm_read_process(p.raw.pid, &mut now) } != 0
@@ -2172,7 +2188,7 @@ fn process_details(p: &model::Process) -> String {
         )
         .unwrap_or_else(|e| e)
     };
-    format!("Name: {}\nPID: {}    Parent PID: {}\nOwner: {}    Status: {}\nBundle: {}\nArchitecture: {:#x}    Threads: {}    Nice: {}\nStarted: {} (Unix seconds)\nCPU: {:.1}%    Memory: {}\nExecutable: {}\nArguments: {}\nOpen files: {}\nSigning information:\n{}",p.info.title,p.raw.pid,p.raw.ppid,p.info.user,p.status(),p.info.bundle,p.raw.arch,threads,p.raw.nice,p.raw.start,p.cpu,model::bytes(p.raw.memory as f64,false),p.info.path,args,if files>=0{files.to_string()}else{"Unavailable".into()},signature)
+    format!("Name: {}\nPID: {}    Parent PID: {}\nOwner: {}    Status: {}\nBundle: {}\nArchitecture: {:#x}    Threads: {}    Nice: {}\nStarted: {} (Unix seconds)\nCPU: {:.1}%    Private resident memory: {}\nExecutable: {}\nArguments: {}\nOpen files: {}\nSigning information:\n{}",p.info.title,p.raw.pid,p.raw.ppid,p.info.user,p.status(),p.info.bundle,p.raw.arch,threads,p.raw.nice,p.raw.start,p.cpu,p.private_memory_text(binary),p.info.path,args,if files>=0{files.to_string()}else{"Unavailable".into()},signature)
 }
 #[link(name = "ServiceManagement", kind = "framework")]
 extern "C" {}

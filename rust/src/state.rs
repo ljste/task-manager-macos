@@ -1,4 +1,4 @@
-use crate::{model::*, services::Service};
+use crate::{model::*, private_memory::MemoryRefresh, services::Service};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -290,13 +290,16 @@ impl RowMetrics {
         let mut valid = false;
         let mut io_valid = false;
         let mut threads_known = false;
-        let (mut cpu, mut memory, mut disk, mut threads, mut time) = (0., 0., 0., 0., 0.);
+        let (mut cpu, mut disk, mut threads, mut time) = (0., 0., 0., 0.);
+        let mut private_bytes = Some(0u64);
         for &i in members {
             let process = &records[i];
+            private_bytes = private_bytes
+                .zip(process.private_resident)
+                .map(|(sum, bytes)| sum + bytes);
             if process.raw.valid != 0 {
                 valid = true;
                 cpu += process.cpu;
-                memory += process.raw.memory as f64;
                 time += process.raw.cpu_ns as f64 / 1e9;
                 if process.raw.threads >= 0 {
                     threads_known = true;
@@ -310,7 +313,7 @@ impl RowMetrics {
         }
         Self {
             cpu: valid.then_some(cpu),
-            memory: valid.then_some(memory),
+            memory: private_bytes.map(|bytes| bytes as f64),
             disk: io_valid.then_some(disk),
             threads: threads_known.then_some(threads),
             time: valid.then_some(time),
@@ -373,6 +376,9 @@ pub struct Shared {
     pub services_visible: bool,
     startup_visible: bool,
     with_threads: bool,
+    pub memory_focus: Vec<i32>,
+    pub full_memory: bool,
+    memory_visible: bool,
     pub stop: bool,
 }
 pub struct Feed {
@@ -492,6 +498,9 @@ impl State {
                 services_visible,
                 startup_visible: prefs.start == 3,
                 with_threads: matches!(prefs.start, 1 | 5),
+                memory_focus: Vec::new(),
+                full_memory: false,
+                memory_visible: matches!(prefs.start, 0 | 4 | 5),
                 stop: false,
             }),
             wake: Condvar::new(),
@@ -592,6 +601,8 @@ impl State {
             }
             shared.services_visible = visible;
             shared.startup_visible = self.page == 3;
+            shared.memory_visible = matches!(self.page, 0 | 4 | 5);
+            shared.memory_focus.clear();
             let with_threads = matches!(self.page, 1 | 5);
             if with_threads && !shared.with_threads && shared.speed != 0 {
                 shared.refresh = true;
@@ -1090,9 +1101,18 @@ pub fn workers(shared: Arc<Feed>) {
             if state.refresh || next.is_some_and(|t| Instant::now() >= t) {
                 state.refresh = false;
                 let with_threads = state.with_threads;
+                sampler.memory_focus.clone_from(&state.memory_focus);
+                let full = std::mem::take(&mut state.full_memory) || speed == 0;
+                let memory = if !state.memory_visible {
+                    MemoryRefresh::Hidden
+                } else if full {
+                    MemoryRefresh::Full
+                } else {
+                    MemoryRefresh::Scheduled
+                };
                 drop(state);
                 let start = Instant::now();
-                let sample = sampler.sample_with_threads(with_threads);
+                let sample = sampler.sample_metrics(with_threads, memory);
                 state = samples.data.lock().unwrap();
                 if state.speed == speed
                     && !state.reset_sample
@@ -1344,11 +1364,32 @@ mod tests {
     }
 
     #[test]
+    fn memory_totals_and_percentages_require_private_readings_for_every_member() {
+        let mut records = fixture_processes();
+        for (p, value) in records.iter_mut().zip([Some(1024), Some(0), None]) {
+            p.raw.memory = 8192;
+            p.private_resident = value;
+        }
+        let mut state = State::new();
+        state.records = records;
+        state.system.raw.ram = 8192;
+        state.memory_percent = true;
+        let row = |members: &[usize]| Row {
+            metrics: RowMetrics::for_processes(&state.records, members),
+            ..Row::default()
+        };
+        assert_eq!(state.row_value(&row(&[0, 1]), "memory"), "12.5%");
+        assert_eq!(state.row_value(&row(&[1]), "memory"), "0.0%");
+        assert_eq!(state.row_value(&row(&[0, 2]), "memory"), "–");
+        assert_eq!(state.row_value(&row(&[2]), "memory"), "–");
+    }
+
+    #[test]
     fn retained_rows_match_rebuild_for_sorted_filtered_and_expanded_tables() {
         let records = fixture_processes();
         let mut next = records.clone();
         next[0].cpu = 0.;
-        next[1].raw.memory += 4096;
+        next[1].private_resident = Some(4096);
         next[2].cpu = 99.;
         next[2].raw.threads = 7;
         next[2].raw.state = 3;

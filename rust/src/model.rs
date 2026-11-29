@@ -1,4 +1,5 @@
 //! Owned monitoring model. No AppKit objects cross the sampler thread boundary.
+use crate::private_memory::{self, Reading as PrivateReading};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -151,14 +152,30 @@ pub struct ProcessInfo {
 pub struct Process {
     pub info: Arc<ProcessInfo>,
     pub raw: ProcessStats,
+    pub private_resident: Option<u64>,
     pub cpu: f64,
     pub read: f64,
     pub write: f64,
 }
+impl From<&Process> for private_memory::Job {
+    fn from(p: &Process) -> Self {
+        Self {
+            process: p.raw,
+            uuid: p.info.uuid,
+            start_ticks: p.info.start_ticks,
+        }
+    }
+}
+
 impl Process {
     pub fn id(&self) -> String {
         format!("{}:{}:{}", self.raw.pid, self.raw.start, self.raw.micro)
     }
+    pub fn private_memory_text(&self, binary: bool) -> String {
+        self.private_resident
+            .map_or_else(|| "–".into(), |n| bytes(n as f64, binary))
+    }
+
     pub fn status(&self) -> &str {
         match self.raw.state {
             1 => "Idle",
@@ -310,6 +327,7 @@ pub struct Sample {
     pub system: Snapshot,
 }
 struct Baseline {
+    private: PrivateReading,
     info: Arc<ProcessInfo>,
     sampled: Instant,
     checked: Instant,
@@ -320,6 +338,10 @@ struct Baseline {
 
 #[derive(Default)]
 pub struct Sampler {
+    memory_worker: Option<private_memory::Worker>,
+    memory_credit_seconds: f64,
+    memory_round: usize,
+    pub memory_focus: Vec<i32>,
     previous: HashMap<(i32, u64, u64), Baseline>,
     users: HashMap<i32, String>,
     system: Option<RawSystem>,
@@ -458,13 +480,15 @@ impl ProcessBatch<'_> {
             return;
         }
         let short_name = r.name[..17].try_into().unwrap();
-        let cached = old.filter(|old| {
+        let same_image = old.filter(|old| {
             old.uid == r.stats.uid
                 && old.info.start_ticks == start_ticks
                 && &old.info.uuid == uuid
                 && old.info.short_name == short_name
-                && self.now.duration_since(old.checked) < Duration::from_secs(4)
         });
+        let private = same_image.map_or_else(PrivateReading::default, |old| old.private);
+        let cached =
+            same_image.filter(|old| self.now.duration_since(old.checked) < Duration::from_secs(4));
         let cpu_ns = (r.stats.valid != 0).then_some(r.stats.cpu_ns);
         let io = (r.stats.io_valid != 0).then_some((r.stats.read, r.stats.write));
         let cpu = cpu_ns
@@ -493,6 +517,7 @@ impl ProcessBatch<'_> {
         self.sampler.previous.insert(
             key,
             Baseline {
+                private,
                 info: info.clone(),
                 sampled: self.now,
                 checked,
@@ -502,6 +527,7 @@ impl ProcessBatch<'_> {
             },
         );
         let p = Process {
+            private_resident: private.bytes,
             raw: ProcessStats {
                 arch: info.arch,
                 ..r.stats
@@ -516,8 +542,107 @@ impl ProcessBatch<'_> {
 }
 
 impl Sampler {
+    fn collect_private_memory(&mut self, wait: bool) {
+        let Some(worker) = &mut self.memory_worker else {
+            return;
+        };
+        while let Some(result) = worker.next(wait) {
+            match result {
+                private_memory::ResultEvent::Reading(job, mut reading) => {
+                    if let Some(previous) = self.previous.get_mut(&job.process.identity()) {
+                        if previous.uid == job.process.uid
+                            && previous.info.uuid == job.uuid
+                            && previous.info.start_ticks == job.start_ticks
+                        {
+                            if reading.transient {
+                                reading.bytes = previous.private.bytes;
+                            }
+                            previous.private = reading;
+                        }
+                    }
+                }
+                private_memory::ResultEvent::Done(spent) => {
+                    self.memory_credit_seconds -=
+                        spent.min(Duration::from_millis(50)).as_secs_f64();
+                }
+            }
+        }
+    }
+
+    fn refresh_private_memory(
+        &mut self,
+        processes: &mut [Process],
+        now: Instant,
+        elapsed: f64,
+        mode: private_memory::MemoryRefresh,
+    ) {
+        if mode == private_memory::MemoryRefresh::Hidden {
+            return;
+        }
+        const BACKGROUND_SHARE: f64 = 0.0035;
+        self.memory_credit_seconds = (self.memory_credit_seconds
+            + elapsed.min(4.) * BACKGROUND_SHARE)
+            .min(4. * BACKGROUND_SHARE);
+        let worker = self
+            .memory_worker
+            .get_or_insert_with(private_memory::Worker::start);
+        if worker.busy {
+            return;
+        }
+
+        let full = mode == private_memory::MemoryRefresh::Full;
+        let oldest_first = self.memory_round % 4 == 0;
+        let mut batch = private_memory::Batch::default();
+        let mut candidates = Vec::new();
+        let mut focus = None;
+        for (i, p) in processes.iter().enumerate() {
+            let reading = self.previous[&p.raw.identity()].private;
+            let focused = self.memory_focus.contains(&p.raw.pid);
+            if full || reading.needs_first_read(now) {
+                batch.immediate.push(private_memory::Job::from(p));
+            } else if let Some(score) = reading.priority(now, p.raw.memory, focused, oldest_first) {
+                if focused && focus.is_none_or(|best| (score, i) > best) {
+                    focus = Some((score, i));
+                }
+                if self.memory_credit_seconds > 0. {
+                    candidates.push((score, i));
+                }
+            }
+        }
+        // New processes and one member of the selected group bypass the background budget.
+        if let Some((_, i)) = focus {
+            batch
+                .immediate
+                .insert(0, private_memory::Job::from(&processes[i]));
+        }
+        if !candidates.is_empty() {
+            candidates.sort_unstable_by(|a, b| b.cmp(a));
+            batch.allowance = Duration::from_secs_f64(self.memory_credit_seconds);
+            batch.background.extend(
+                candidates
+                    .into_iter()
+                    .filter(|c| Some(*c) != focus)
+                    .map(|(_, i)| private_memory::Job::from(&processes[i])),
+            );
+            self.memory_round = self.memory_round.wrapping_add(1);
+        }
+        if batch.immediate.is_empty() && batch.background.is_empty() {
+            return;
+        }
+        worker.submit(batch);
+        if full {
+            self.collect_private_memory(true);
+            for p in processes {
+                p.private_resident = self.previous[&p.raw.identity()].private.bytes;
+            }
+        }
+    }
+
     pub fn reset(&mut self) {
-        self.previous.clear();
+        for previous in self.previous.values_mut() {
+            previous.cpu_ns = None;
+            previous.io = None;
+        }
         self.system = None;
         self.cores.clear();
         self.time = None;
@@ -527,6 +652,15 @@ impl Sampler {
     }
 
     pub fn sample_with_threads(&mut self, with_threads: bool) -> Sample {
+        self.sample_metrics(with_threads, private_memory::MemoryRefresh::Scheduled)
+    }
+
+    pub fn sample_metrics(
+        &mut self,
+        with_threads: bool,
+        memory: private_memory::MemoryRefresh,
+    ) -> Sample {
+        self.collect_private_memory(memory == private_memory::MemoryRefresh::Full);
         let now = Instant::now();
         let dt = self
             .time
@@ -548,7 +682,8 @@ impl Sampler {
                 collect_process,
             )
         };
-        let processes = batch.processes;
+        let mut processes = batch.processes;
+        self.refresh_private_memory(&mut processes, now, dt, memory);
         let mut cp = std::ptr::null_mut();
         let nc = unsafe { tm_cpu_load(&mut cp) };
         let cores = if !cp.is_null() {
@@ -845,9 +980,75 @@ mod tests {
 mod regression_tests {
     use super::*;
     use std::{
-        io::Write,
+        io::{BufRead, BufReader, Write},
         process::{Command, Stdio},
     };
+    #[test]
+    fn new_processes_get_private_readings_even_with_no_background_budget() {
+        let mut sampler = Sampler {
+            memory_credit_seconds: -1.,
+            ..Sampler::default()
+        };
+        let first = sampler.sample_with_threads(false);
+        sampler.collect_private_memory(true);
+        let this = first
+            .processes
+            .iter()
+            .find(|p| p.raw.pid == std::process::id() as i32)
+            .unwrap();
+        assert!(sampler.previous[&this.raw.identity()]
+            .private
+            .bytes
+            .is_some());
+
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let snapshot = sampler.sample_with_threads(false);
+        sampler.collect_private_memory(true);
+        let target = snapshot
+            .processes
+            .iter()
+            .find(|p| p.raw.pid == child.id() as i32)
+            .unwrap();
+        let reading = sampler.previous[&target.raw.identity()].private.bytes;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(reading.is_some());
+    }
+
+    #[test]
+    fn resident_memory_counts_private_and_cow_pages_and_excludes_shared_pages() {
+        let mut child = Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-c",
+                include_str!("../tests/fixtures/resident_pages.py"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut reads = Vec::new();
+        for (stage, expected) in output.lines().zip(["ready", "private", "shared", "copy"]) {
+            assert_eq!(stage.unwrap(), expected);
+            let mut raw: RawProcess = unsafe { std::mem::zeroed() };
+            assert_ne!(unsafe { tm_read_process(child.id() as i32, &mut raw) }, 0);
+            let private = PrivateReading::read(&raw.stats).bytes.unwrap();
+            reads.push((private, raw.stats.memory));
+            raw.stats.micro += 1;
+            assert!(PrivateReading::read(&raw.stats).bytes.is_none());
+            writeln!(input).unwrap();
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        let mib = 1024 * 1024;
+        assert!(reads[1].0 > reads[0].0 + 30 * mib);
+        assert!(reads[2].1 > reads[1].1 + 30 * mib);
+        assert!(reads[2].0.abs_diff(reads[1].0) < 2 * mib);
+        assert!(reads[3].0 > reads[2].0 + 30 * mib);
+    }
+
     fn process(pid: i32, ppid: i32, app: &str) -> Process {
         let mut raw: ProcessStats = unsafe { std::mem::zeroed() };
         raw.pid = pid;
@@ -857,6 +1058,7 @@ mod regression_tests {
         raw.start = 123;
         raw.micro = 456;
         Process {
+            private_resident: None,
             raw,
             info: Arc::new(ProcessInfo {
                 uuid: [0; 16],

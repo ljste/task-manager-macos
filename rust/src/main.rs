@@ -1,6 +1,7 @@
 mod draw;
 mod model;
 mod power;
+mod private_memory;
 mod services;
 mod startup;
 mod state;
