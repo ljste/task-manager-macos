@@ -1,4 +1,6 @@
-use crate::{model::*, private_memory::MemoryRefresh, services::Service};
+use crate::{
+    model::*, private_memory::MemoryRefresh, services::Service, temperature::TemperatureSensors,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -375,6 +377,7 @@ pub struct Shared {
     pub scan: bool,
     pub services_visible: bool,
     startup_visible: bool,
+    performance_visible: bool,
     with_threads: bool,
     pub memory_focus: Vec<i32>,
     pub full_memory: bool,
@@ -497,6 +500,7 @@ impl State {
                 scan: services_visible,
                 services_visible,
                 startup_visible: prefs.start == 3,
+                performance_visible: prefs.start == 1,
                 with_threads: matches!(prefs.start, 1 | 5),
                 memory_focus: Vec::new(),
                 full_memory: false,
@@ -604,11 +608,16 @@ impl State {
             shared.memory_visible = matches!(self.page, 0 | 4 | 5);
             shared.memory_focus.clear();
             let with_threads = matches!(self.page, 1 | 5);
-            if with_threads && !shared.with_threads && shared.speed != 0 {
+            let performance = self.page == 1;
+            if shared.speed != 0
+                && ((with_threads && !shared.with_threads)
+                    || (performance && !shared.performance_visible))
+            {
                 shared.refresh = true;
                 shared.latest = None;
             }
             shared.with_threads = with_threads;
+            shared.performance_visible = performance;
             self.shared.wake.notify_all();
         }
         self.sort = if n == 5 { "cpu" } else { "name" }.into();
@@ -1089,9 +1098,14 @@ pub fn workers(shared: Arc<Feed>) {
     let samples = shared.clone();
     std::thread::spawn(move || {
         let mut sampler = Sampler::default();
+        let mut temperature_sensors = None;
         let mut last_start: Option<Instant> = None;
         let mut state = samples.data.lock().unwrap();
         while !state.stop {
+            let performance = state.performance_visible;
+            if !performance {
+                temperature_sensors = None;
+            }
             let speed = state.speed;
             let interval = refresh_interval(speed);
             let next = interval.and_then(|d| last_start.map(|t| t + d));
@@ -1112,11 +1126,21 @@ pub fn workers(shared: Arc<Feed>) {
                 };
                 drop(state);
                 let start = Instant::now();
-                let sample = sampler.sample_metrics(with_threads, memory);
+                let mut sample = sampler.sample_metrics(with_threads, memory);
+                if performance {
+                    let sensors = temperature_sensors.get_or_insert_with(|| {
+                        TemperatureSensors::open(&cstr(&sample.system.raw.brand))
+                    });
+                    (
+                        sample.system.cpu_temperature_celsius,
+                        sample.system.gpu_temperature_celsius,
+                    ) = sensors.read();
+                }
                 state = samples.data.lock().unwrap();
                 if state.speed == speed
                     && !state.reset_sample
                     && (!state.with_threads || with_threads)
+                    && (!state.performance_visible || performance)
                 {
                     state.latest = Some(sample);
                     drop(state);

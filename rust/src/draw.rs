@@ -1401,6 +1401,10 @@ fn perf_values(
     }
     values
 }
+fn temperature_text(celsius: Option<f32>) -> String {
+    celsius.map_or_else(|| "–".into(), |value| format!("{value:.0} °C"))
+}
+
 fn performance(p: &mut Painter, s: &mut State) {
     let side = s.sidebar();
     let dark = s.prefs.dark;
@@ -1452,7 +1456,10 @@ fn performance(p: &mut Painter, s: &mut State) {
                 false,
             );
             let value = match i {
-                0 => format!("{:0.0}%", s.system.cpu),
+                0 => match s.system.cpu_temperature_celsius {
+                    Some(value) => format!("{:.0}%  ·  {value:.0} °C", s.system.cpu),
+                    None => format!("{:.0}%", s.system.cpu),
+                },
                 1 => format!(
                     "{:0.1}/{:0.1} GB ({:0.0}%)",
                     s.system.used() as f64 / 1073741824.,
@@ -1468,7 +1475,7 @@ fn performance(p: &mut Painter, s: &mut State) {
                     bytes(s.system.sent, false),
                     bytes(s.system.received, false)
                 ),
-                _ => "–".into(),
+                _ => temperature_text(s.system.gpu_temperature_celsius),
             };
             p.text(
                 &value,
@@ -1613,7 +1620,7 @@ fn performance(p: &mut Painter, s: &mut State) {
         }
         if !s.graph_only {
             p.text(
-                &*if r < 2 {
+                &*if matches!(r, 0 | 1 | 4) {
                     "100%".into()
                 } else {
                     format!("{}/s", bytes(max, s.prefs.binary))
@@ -1684,6 +1691,10 @@ fn performance(p: &mut Painter, s: &mut State) {
             ];
             details = vec![
                 ("Base speed:", "–".into()),
+                (
+                    "CPU temperature:",
+                    temperature_text(s.system.cpu_temperature_celsius),
+                ),
                 ("Sockets:", "1".into()),
                 ("Cores:", s.system.raw.physical.to_string()),
                 ("Logical processors:", s.system.raw.logical.to_string()),
@@ -1780,6 +1791,10 @@ fn performance(p: &mut Painter, s: &mut State) {
             metrics = vec![
                 ("Utilization", "–".into()),
                 ("GPU memory", "Unified".into()),
+                (
+                    "GPU temperature",
+                    temperature_text(s.system.gpu_temperature_celsius),
+                ),
             ];
             details = vec![
                 ("Graphics API:", "Metal".into()),

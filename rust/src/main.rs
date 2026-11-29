@@ -5,6 +5,7 @@ mod private_memory;
 mod services;
 mod startup;
 mod state;
+mod temperature;
 mod ui;
 fn main() {
     if std::env::args().any(|a| a == "--bench-model") {

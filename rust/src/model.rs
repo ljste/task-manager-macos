@@ -261,6 +261,8 @@ impl Process {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub raw: RawSystem,
+    pub cpu_temperature_celsius: Option<f32>,
+    pub gpu_temperature_celsius: Option<f32>,
     pub cpu: f64,
     pub read: f64,
     pub write: f64,
