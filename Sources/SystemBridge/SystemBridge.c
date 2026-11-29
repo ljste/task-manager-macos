@@ -227,6 +227,62 @@ double tm_gpu_utilization(void) {
     return percent;
 }
 
+static int64_t gpu_queue_time(CFTypeRef usage) {
+    if (!usage || CFGetTypeID(usage) != CFArrayGetTypeID()) return -1;
+    int64_t total = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(usage); i++) {
+        CFTypeRef queue = CFArrayGetValueAtIndex(usage, i);
+        if (CFGetTypeID(queue) != CFDictionaryGetTypeID()) return -1;
+        CFTypeRef value = CFDictionaryGetValue(queue, CFSTR("accumulatedGPUTime"));
+        int64_t ns;
+        if (!value || CFGetTypeID(value) != CFNumberGetTypeID() ||
+            !CFNumberGetValue(value, kCFNumberSInt64Type, &ns) || ns < 0 || ns > INT64_MAX - total) return -1;
+        total += ns;
+    }
+    return total;
+}
+
+int tm_visit_gpu_clients(void *context, TMGPUClientVisitor visit) {
+    io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (!gpu) return 0;
+    io_iterator_t children = IO_OBJECT_NULL;
+    kern_return_t result = IORegistryEntryGetChildIterator(gpu, kIOServicePlane, &children);
+    IOObjectRelease(gpu);
+    if (result != KERN_SUCCESS) return 0;
+
+    int supported = 0, complete = 1;
+    io_object_t child;
+    while ((child = IOIteratorNext(children))) {
+        CFMutableDictionaryRef props = NULL;
+        if (IORegistryEntryCreateCFProperties(child, &props, NULL, 0) == KERN_SUCCESS && props) {
+            CFTypeRef usage = CFDictionaryGetValue(props, CFSTR("AppUsage"));
+            if (usage || IOObjectConformsTo(child, "AGXDeviceUserClient")) {
+                CFTypeRef owner = CFDictionaryGetValue(props, CFSTR("IOUserClientCreator"));
+                char name[256];
+                int pid = 0;
+                uint64_t id;
+                if (owner && CFGetTypeID(owner) == CFStringGetTypeID() &&
+                    CFStringGetCString(owner, name, sizeof(name), kCFStringEncodingUTF8) &&
+                    sscanf(name, "pid %d", &pid) == 1 && pid > 0 &&
+                    IORegistryEntryGetRegistryEntryID(child, &id) == KERN_SUCCESS) {
+                    int64_t ns = gpu_queue_time(usage);
+                    supported |= ns >= 0;
+                    visit(context, pid, id, ns);
+                } else {
+                    complete = 0;
+                }
+            }
+            CFRelease(props);
+        } else {
+            complete = 0;
+        }
+        IOObjectRelease(child);
+    }
+    complete = complete && IOIteratorIsValid(children);
+    IOObjectRelease(children);
+    return supported && complete;
+}
+
 void tm_system(TMSystem *s) {
  memset(s,0,sizeof(*s)); host_cpu_load_info_data_t cpu; mach_msg_type_number_t nc=HOST_CPU_LOAD_INFO_COUNT;
  mach_port_t host=mach_host_self();

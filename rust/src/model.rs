@@ -1,5 +1,6 @@
 //! Owned monitoring model. No AppKit objects cross the sampler thread boundary.
 use crate::private_memory::{self, Reading as PrivateReading};
+use crate::process_gpu::ProcessGpu;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -155,6 +156,7 @@ pub struct Process {
     pub raw: ProcessStats,
     pub private_resident: Option<u64>,
     pub cpu: f64,
+    pub gpu: Option<f64>,
     pub read: f64,
     pub write: f64,
 }
@@ -344,6 +346,7 @@ struct Baseline {
 
 #[derive(Default)]
 pub struct Sampler {
+    process_gpu: ProcessGpu,
     memory_worker: Option<private_memory::Worker>,
     memory_credit_seconds: f64,
     memory_round: usize,
@@ -533,6 +536,7 @@ impl ProcessBatch<'_> {
             },
         );
         let p = Process {
+            gpu: None,
             private_resident: private.bytes,
             raw: ProcessStats {
                 arch: info.arch,
@@ -645,6 +649,7 @@ impl Sampler {
     }
 
     pub fn reset(&mut self) {
+        self.process_gpu = ProcessGpu::default();
         for previous in self.previous.values_mut() {
             previous.cpu_ns = None;
             previous.io = None;
@@ -658,13 +663,14 @@ impl Sampler {
     }
 
     pub fn sample_with_threads(&mut self, with_threads: bool) -> Sample {
-        self.sample_metrics(with_threads, private_memory::MemoryRefresh::Scheduled)
+        self.sample_metrics(with_threads, private_memory::MemoryRefresh::Scheduled, true)
     }
 
     pub fn sample_metrics(
         &mut self,
         with_threads: bool,
         memory: private_memory::MemoryRefresh,
+        with_gpu: bool,
     ) -> Sample {
         self.collect_private_memory(memory == private_memory::MemoryRefresh::Full);
         let now = Instant::now();
@@ -689,6 +695,11 @@ impl Sampler {
             )
         };
         let mut processes = batch.processes;
+        if with_gpu {
+            self.process_gpu.sample(&mut processes);
+        } else {
+            self.process_gpu = ProcessGpu::default();
+        }
         self.refresh_private_memory(&mut processes, now, dt, memory);
         let mut cp = std::ptr::null_mut();
         let nc = unsafe { tm_cpu_load(&mut cp) };
@@ -1067,6 +1078,7 @@ mod regression_tests {
         raw.micro = 456;
         Process {
             private_resident: None,
+            gpu: None,
             raw,
             info: Arc::new(ProcessInfo {
                 uuid: [0; 16],

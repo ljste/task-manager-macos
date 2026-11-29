@@ -34,6 +34,7 @@ The former Swift implementation remains in `Sources/` and `Tests/` as a historic
 
 - **Processes / Details:** click a header to sort and reverse it; the selected header has shading and a direction chevron. Resize columns by dragging their edges; use View → Select columns to change visibility. Search names, paths, bundle IDs, PIDs, and owners. Expand app groups with their disclosure arrows. Command-click and Shift-click select multiple rows.
 - **Memory column:** Processes, Details and Users show private resident pages reported by the macOS kernel, including private copy-on-write pages. Shared and compressed pages are excluded. A dash means a reading or a complete group total is unavailable. A background worker measures new processes immediately and publishes readings as they arrive. Subsequent scans prioritize the selection and processes with changing memory use. Press F5 for a fresh reading of all accessible processes.
+- **GPU column:** Processes shows device-wide usage in the header and each process’s share of elapsed time spent executing GPU commands in its row. Click GPU to sort by usage, or expand an app to see its helpers. App groups combine their members’ readings. Concurrent GPU work can overlap. A dash means the driver or a previous reading is unavailable.
 - **Process actions:** End task requests termination; More → Force quit terminates immediately. Both confirm and revalidate PID, start time, and owner before signaling. Critical/system/other-user processes and groups containing them are protected. Properties shows identity, path, arguments, open-file count, and available signing information, with scrolling and Copy details.
 - **Performance:** choose CPU, Memory, Disk 0, Network, or GPU 0. GPU 0 graphs device-wide utilization from 0 to 100% when the graphics driver exposes it. The CPU and GPU cards and their detail views show each chip component’s average temperature in °C when its sensors are available. Right-click CPU → Change graph to → Logical processors. Kernel overlays, graph summary view, and copying are supported. Double-click a main graph to toggle summary; Escape exits it.
 - **Efficiency mode:** controls the current power source's actual macOS Low Power Mode for the whole Mac. A confirmation explains this scope; macOS asks for administrator authorization. Turning it off restores the saved previous mode, including High Power where supported. Other power-source profiles are preserved. It is not Windows per-process EcoQoS.
@@ -54,7 +55,7 @@ Command-1…8 switches pages; Command-F searches; Command-N runs an application;
 | UI | Rust, objc2, native AppKit; custom Windows-style drawing, native text editing, accessible controls |
 | Processes | libproc, BSD identity checks, Mach CPU-time conversion, bundle metadata |
 | CPU | Mach host and per-processor tick deltas, runtime core counts, sysctl metadata |
-| GPU | Device utilization from the graphics accelerator's IOKit performance statistics |
+| GPU | Device utilization from IOKit performance statistics and per-process GPU time from accelerator clients |
 | CPU and GPU temperatures | Read-only AppleSMC core sensor readings, sampled while Performance is open |
 | Memory | Host VM counters, per-region private resident pages from libproc, swap usage |
 | Disk | Published IOKit block-storage totals, permitted process I/O counters, statfs capacity |
@@ -79,7 +80,7 @@ Sorting by CPU and Name took 4.19 to 4.70 ms across six measured actions in 2.1.
 
 ## Limitations
 
-macOS supplies the metrics and actions behind the Windows-style interface. Disk and network totals aggregate devices. Per-process GPU utilization, per-process network traffic, dynamic CPU clocks and disk active-time percentages are unavailable. Windows-specific features such as affinity masks, NUMA controls and process dumps are also unavailable. Font rendering, native dialogs, window snapping and some table interactions differ from Windows.
+macOS supplies the metrics and actions behind the Windows-style interface. Disk and network totals aggregate devices. Per-process GPU readings depend on the counters the Apple Silicon driver exposes. Per-process network traffic, dynamic CPU clocks and disk active-time percentages are unavailable. Windows-specific features such as affinity masks, NUMA controls and process dumps are also unavailable. Font rendering, native dialogs, window snapping and some table interactions differ from Windows.
 
 ## License
 

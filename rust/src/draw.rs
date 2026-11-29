@@ -790,6 +790,10 @@ pub fn render(p: &mut Painter, s: &mut State) {
 pub fn metric_heading(s: &State, key: &str) -> String {
     match key {
         "cpu" => format!("{:.0}%", s.system.cpu),
+        "gpu" => s
+            .system
+            .gpu_utilization
+            .map_or_else(|| "–".into(), |v| format!("{v:.0}%")),
         "memory" => format!("{:.0}%", s.system.memory()),
         "disk" => format!(
             "{}/s",
@@ -812,7 +816,7 @@ pub struct MetricCell {
 impl MetricCell {
     pub fn new(s: &State, row: &Row, key: &str) -> Self {
         let scale = match key {
-            "cpu" => Some(100.),
+            "cpu" | "gpu" => Some(100.),
             "memory" => Some(s.system.raw.ram as f64),
             "disk" => Some(s.system.read + s.system.write),
             "network" => Some(1.),

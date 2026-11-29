@@ -2,6 +2,7 @@ mod draw;
 mod model;
 mod power;
 mod private_memory;
+mod process_gpu;
 mod services;
 mod startup;
 mod state;

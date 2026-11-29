@@ -30,6 +30,9 @@ int tm_read_process(int pid, TMProcess *p);
 void tm_system(TMSystem *s);
 /* Returns the integrated GPU's device utilization in percent, or -1 if unavailable. */
 double tm_gpu_utilization(void);
+typedef void (*TMGPUClientVisitor)(void *context, int pid, uint64_t client_id, int64_t gpu_ns);
+/* Returns 1 for a complete scan. Negative client times indicate unreadable counters. */
+int tm_visit_gpu_clients(void *context, TMGPUClientVisitor visit);
 int tm_arguments(int pid, char *buffer, int capacity);
 int tm_open_files(int pid);
 int tm_sessions(char *buffer, int capacity);

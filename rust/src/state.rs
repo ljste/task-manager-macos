@@ -280,6 +280,7 @@ pub fn columns(page: usize) -> Vec<Column> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RowMetrics {
     pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
     pub memory: Option<f64>,
     pub disk: Option<f64>,
     pub threads: Option<f64>,
@@ -294,8 +295,10 @@ impl RowMetrics {
         let mut threads_known = false;
         let (mut cpu, mut disk, mut threads, mut time) = (0., 0., 0., 0.);
         let mut private_bytes = Some(0u64);
+        let mut gpu = Some(0.);
         for &i in members {
             let process = &records[i];
+            gpu = gpu.zip(process.gpu).map(|(sum, value)| sum + value);
             private_bytes = private_bytes
                 .zip(process.private_resident)
                 .map(|(sum, bytes)| sum + bytes);
@@ -315,6 +318,7 @@ impl RowMetrics {
         }
         Self {
             cpu: valid.then_some(cpu),
+            gpu: gpu.map(|sum| sum.min(100.)),
             memory: private_bytes.map(|bytes| bytes as f64),
             disk: io_valid.then_some(disk),
             threads: threads_known.then_some(threads),
@@ -378,6 +382,7 @@ pub struct Shared {
     pub services_visible: bool,
     startup_visible: bool,
     performance_visible: bool,
+    process_gpu_visible: bool,
     with_threads: bool,
     pub memory_focus: Vec<i32>,
     pub full_memory: bool,
@@ -501,6 +506,7 @@ impl State {
                 services_visible,
                 startup_visible: prefs.start == 3,
                 performance_visible: prefs.start == 1,
+                process_gpu_visible: false,
                 with_threads: matches!(prefs.start, 1 | 5),
                 memory_focus: Vec::new(),
                 full_memory: false,
@@ -580,7 +586,7 @@ impl State {
                     !hidden.contains(&c.key)
                 } else {
                     match self.page {
-                        0 => !["gpu", "pid"].contains(&c.key.as_str()),
+                        0 => c.key != "pid",
                         5 => !["threads", "time", "path", "nice", "ppid", "bundle", "start"]
                             .contains(&c.key.as_str()),
                         _ => true,
@@ -593,7 +599,17 @@ impl State {
                 }
                 c
             })
-            .collect()
+            .collect();
+        let visible = self.page == 0 && self.columns.iter().any(|c| c.key == "gpu");
+        let mut shared = self.shared.data.lock().unwrap();
+        if visible != shared.process_gpu_visible {
+            shared.process_gpu_visible = visible;
+            if visible && shared.speed != 0 {
+                shared.refresh = true;
+                shared.latest = None;
+            }
+            self.shared.wake.notify_all();
+        }
     }
     pub fn set_page(&mut self, n: usize) {
         self.page = n.min(7);
@@ -755,6 +771,7 @@ impl State {
         match key {
             "pid" => row.metrics.pid,
             "cpu" => row.metrics.cpu,
+            "gpu" => row.metrics.gpu,
             "memory" => row.metrics.memory,
             "disk" => row.metrics.disk,
             "time" => row.metrics.time,
@@ -805,7 +822,7 @@ impl State {
             return std::borrow::Cow::Borrowed(self.row_text(row, key).unwrap_or("–"));
         };
         std::borrow::Cow::Owned(match key {
-            "cpu" => format!("{number:0.1}%"),
+            "cpu" | "gpu" => format!("{number:0.1}%"),
             "memory" => {
                 if self.memory_percent {
                     format!("{:0.1}%", number / self.system.raw.ram.max(1) as f64 * 100.)
@@ -874,7 +891,7 @@ impl State {
             }
             if matches!(
                 self.sort.as_str(),
-                "cpu" | "memory" | "disk" | "status" | "threads" | "time" | "nice"
+                "cpu" | "gpu" | "memory" | "disk" | "status" | "threads" | "time" | "nice"
             ) {
                 self.sort_rows();
             }
@@ -1103,6 +1120,7 @@ pub fn workers(shared: Arc<Feed>) {
         let mut state = samples.data.lock().unwrap();
         while !state.stop {
             let performance = state.performance_visible;
+            let process_gpu_visible = state.process_gpu_visible;
             if !performance {
                 temperature_sensors = None;
             }
@@ -1126,7 +1144,7 @@ pub fn workers(shared: Arc<Feed>) {
                 };
                 drop(state);
                 let start = Instant::now();
-                let mut sample = sampler.sample_metrics(with_threads, memory);
+                let mut sample = sampler.sample_metrics(with_threads, memory, process_gpu_visible);
                 if performance {
                     let sensors = temperature_sensors.get_or_insert_with(|| {
                         TemperatureSensors::open(&cstr(&sample.system.raw.brand))
@@ -1141,6 +1159,7 @@ pub fn workers(shared: Arc<Feed>) {
                     && !state.reset_sample
                     && (!state.with_threads || with_threads)
                     && (!state.performance_visible || performance)
+                    && (!state.process_gpu_visible || process_gpu_visible)
                 {
                     state.latest = Some(sample);
                     drop(state);
@@ -1409,10 +1428,39 @@ mod tests {
     }
 
     #[test]
+    fn process_gpu_groups_and_column_visibility() {
+        let mut state = State::new();
+        state.prefs.hidden.remove(&0);
+        state.set_page(0);
+        assert!(state.columns.iter().any(|c| c.key == "gpu"));
+        assert!(state.shared.data.lock().unwrap().process_gpu_visible);
+        let mut records = fixture_processes();
+        for (p, gpu) in records.iter_mut().zip([Some(23.), Some(42.), None]) {
+            p.gpu = gpu;
+        }
+        state.records = records;
+        let group = state.process_row(vec![0, 1], "group".into(), "Editor".into(), true);
+        assert_eq!(state.row_value(&group, "gpu"), "65.0%");
+        assert_eq!(RowMetrics::for_processes(&state.records, &[0, 2]).gpu, None);
+        state
+            .prefs
+            .hidden
+            .entry(0)
+            .or_default()
+            .insert("gpu".into());
+        state.reset_columns();
+        assert!(!state.columns.iter().any(|c| c.key == "gpu"));
+        assert!(!state.shared.data.lock().unwrap().process_gpu_visible);
+    }
+
+    #[test]
     fn retained_rows_match_rebuild_for_sorted_filtered_and_expanded_tables() {
         let records = fixture_processes();
         let mut next = records.clone();
         next[0].cpu = 0.;
+        next[0].gpu = Some(5.);
+        next[1].gpu = Some(45.);
+        next[2].gpu = Some(80.);
         next[1].private_resident = Some(4096);
         next[2].cpu = 99.;
         next[2].raw.threads = 7;
@@ -1420,6 +1468,7 @@ mod tests {
         for (page, sort, query) in [
             (0, "name", "tester"),
             (0, "cpu", ""),
+            (0, "gpu", ""),
             (4, "memory", "tester"),
             (5, "status", ""),
         ] {
