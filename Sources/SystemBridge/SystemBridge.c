@@ -206,6 +206,27 @@ static uint64_t number(CFDictionaryRef d, const char *key) {
  CFStringRef k=CFStringCreateWithCString(NULL,key,kCFStringEncodingUTF8); CFTypeRef v=CFDictionaryGetValue(d,k); int64_t n=0;
  if(v && CFGetTypeID(v)==CFNumberGetTypeID()) CFNumberGetValue(v,kCFNumberSInt64Type,&n); CFRelease(k); return n>0?n:0;
 }
+double tm_gpu_utilization(void) {
+    io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (!gpu) return -1;
+
+    CFTypeRef stats = IORegistryEntryCreateCFProperty(gpu, CFSTR("PerformanceStatistics"), NULL, 0);
+    IOObjectRelease(gpu);
+    if (!stats) return -1;
+
+    double percent = -1;
+    if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+        CFTypeRef value = CFDictionaryGetValue(stats, CFSTR("Device Utilization %"));
+        double reading;
+        if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+            CFNumberGetValue(value, kCFNumberDoubleType, &reading) && reading >= 0 && reading <= 100) {
+            percent = reading;
+        }
+    }
+    CFRelease(stats);
+    return percent;
+}
+
 void tm_system(TMSystem *s) {
  memset(s,0,sizeof(*s)); host_cpu_load_info_data_t cpu; mach_msg_type_number_t nc=HOST_CPU_LOAD_INFO_COUNT;
  mach_port_t host=mach_host_self();

@@ -88,6 +88,7 @@ pub struct Core {
 }
 extern "C" {
     fn tm_system(out: *mut RawSystem);
+    fn tm_gpu_utilization() -> f64;
     fn tm_visit_processes(
         with_threads: i32,
         context: *mut c_void,
@@ -263,6 +264,7 @@ pub struct Snapshot {
     pub raw: RawSystem,
     pub cpu_temperature_celsius: Option<f32>,
     pub gpu_temperature_celsius: Option<f32>,
+    pub gpu_utilization: Option<f64>,
     pub cpu: f64,
     pub read: f64,
     pub write: f64,
@@ -288,6 +290,7 @@ pub struct GraphSample {
     pub at: Instant,
     pub continuous: bool,
     pub cpu: f64,
+    pub gpu_utilization: Option<f64>,
     pub memory: f64,
     pub disk: Option<(f64, f64)>,
     pub sent: f64,
@@ -313,6 +316,7 @@ pub fn record_graph(history: &mut VecDeque<GraphSample>, at: Instant, system: &S
             at,
             continuous,
             cpu: system.cpu,
+            gpu_utilization: system.gpu_utilization,
             memory: system.memory(),
             disk: (system.raw.disk_valid != 0).then_some((system.read, system.write)),
             sent: system.sent,
@@ -706,8 +710,10 @@ impl Sampler {
                 }
             })
             .collect();
+        let gpu_utilization = unsafe { tm_gpu_utilization() };
         let mut sys = Snapshot {
             raw,
+            gpu_utilization: (gpu_utilization >= 0.).then_some(gpu_utilization),
             cores: values,
             elapsed: dt,
             ..Default::default()

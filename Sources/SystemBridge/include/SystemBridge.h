@@ -28,6 +28,8 @@ uint64_t tm_ticks_to_ns(uint64_t ticks);
 int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64_t *bytes);
 int tm_read_process(int pid, TMProcess *p);
 void tm_system(TMSystem *s);
+/* Returns the integrated GPU's device utilization in percent, or -1 if unavailable. */
+double tm_gpu_utilization(void);
 int tm_arguments(int pid, char *buffer, int capacity);
 int tm_open_files(int pid);
 int tm_sessions(char *buffer, int capacity);

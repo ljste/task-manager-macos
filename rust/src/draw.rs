@@ -1395,6 +1395,7 @@ fn perf_values(
             } else {
                 sample.received + sample.sent
             }),
+            4 => sample.gpu_utilization,
             _ => None,
         };
         values.push((x, value));
@@ -1403,6 +1404,14 @@ fn perf_values(
 }
 fn temperature_text(celsius: Option<f32>) -> String {
     celsius.map_or_else(|| "–".into(), |value| format!("{value:.0} °C"))
+}
+
+fn usage_and_temperature(usage: Option<f64>, celsius: Option<f32>) -> String {
+    match (usage, celsius) {
+        (Some(percent), Some(temp)) => format!("{percent:.0}%  ·  {temp:.0} °C"),
+        (Some(percent), None) => format!("{percent:.0}%"),
+        (None, temp) => temperature_text(temp),
+    }
 }
 
 fn performance(p: &mut Painter, s: &mut State) {
@@ -1456,10 +1465,7 @@ fn performance(p: &mut Painter, s: &mut State) {
                 false,
             );
             let value = match i {
-                0 => match s.system.cpu_temperature_celsius {
-                    Some(value) => format!("{:.0}%  ·  {value:.0} °C", s.system.cpu),
-                    None => format!("{:.0}%", s.system.cpu),
-                },
+                0 => usage_and_temperature(Some(s.system.cpu), s.system.cpu_temperature_celsius),
                 1 => format!(
                     "{:0.1}/{:0.1} GB ({:0.0}%)",
                     s.system.used() as f64 / 1073741824.,
@@ -1475,7 +1481,10 @@ fn performance(p: &mut Painter, s: &mut State) {
                     bytes(s.system.sent, false),
                     bytes(s.system.received, false)
                 ),
-                _ => temperature_text(s.system.gpu_temperature_celsius),
+                _ => usage_and_temperature(
+                    s.system.gpu_utilization,
+                    s.system.gpu_temperature_celsius,
+                ),
             };
             p.text(
                 &value,
@@ -1608,7 +1617,10 @@ fn performance(p: &mut Painter, s: &mut State) {
             100.
         };
         graph(p, [left, gtop, width, gh], &v, &k, max, color, dark, true);
-        if r == 4 {
+        if r == 4
+            && s.system.gpu_utilization.is_none()
+            && v.iter().all(|(_, value)| value.is_none())
+        {
             p.text(
                 "Utilization unavailable",
                 [left + 15., gtop + 20., width - 30., 30.],
@@ -1789,7 +1801,12 @@ fn performance(p: &mut Painter, s: &mut State) {
         }
         _ => {
             metrics = vec![
-                ("Utilization", "–".into()),
+                (
+                    "Utilization",
+                    s.system
+                        .gpu_utilization
+                        .map_or_else(|| "–".into(), |v| format!("{v:.0}%")),
+                ),
                 ("GPU memory", "Unified".into()),
                 (
                     "GPU temperature",
@@ -2224,8 +2241,37 @@ fn dialog(p: &mut Painter, s: &mut State) {
 }
 
 #[cfg(test)]
-mod patch_geometry_tests {
+mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn gpu_graph_preserves_idle_busy_and_missing_device_readings() {
+        let mut state = State::new();
+        let start = Instant::now();
+        for (i, usage) in [Some(0.), Some(32.5), None, Some(100.)]
+            .into_iter()
+            .enumerate()
+        {
+            let sample = Snapshot {
+                elapsed: 0.5,
+                gpu_utilization: usage,
+                ..Default::default()
+            };
+            record_graph(
+                &mut state.samples,
+                start + Duration::from_millis(i as u64 * 500),
+                &sample,
+            );
+        }
+        let readings: Vec<_> = perf_values(&state, 4, None, false)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(readings, [Some(0.), Some(32.5), None, Some(100.)]);
+        assert_eq!(usage_and_temperature(Some(0.), None), "0%");
+        assert_eq!(usage_and_temperature(None, Some(64.)), "64 °C");
+    }
 
     #[test]
     fn cell_patch_uses_unclipped_coordinates_while_scrolled() {
