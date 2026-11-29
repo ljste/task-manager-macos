@@ -3,6 +3,7 @@ mod model;
 mod power;
 mod private_memory;
 mod process_gpu;
+mod process_network;
 mod services;
 mod startup;
 mod state;

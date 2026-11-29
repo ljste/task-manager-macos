@@ -819,7 +819,7 @@ impl MetricCell {
             "cpu" | "gpu" => Some(100.),
             "memory" => Some(s.system.raw.ram as f64),
             "disk" => Some(s.system.read + s.system.write),
-            "network" => Some(1.),
+            "network" if s.page != 2 => Some(s.system.sent + s.system.received),
             _ => None,
         };
         let heat = scale.map(|scale| {

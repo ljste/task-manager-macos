@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "task-manager"
-version = "2.1.8"
+version = "2.1.9"
 dependencies = [
  "cc",
  "dispatch2",

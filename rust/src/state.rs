@@ -1,5 +1,6 @@
 use crate::{
-    model::*, private_memory::MemoryRefresh, services::Service, temperature::TemperatureSensors,
+    model::*, private_memory::MemoryRefresh, process_network::ProcessNetwork, services::Service,
+    temperature::TemperatureSensors,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -284,6 +285,8 @@ pub struct RowMetrics {
     pub memory: Option<f64>,
     pub memory_partial: bool,
     pub disk: Option<f64>,
+    pub network: Option<f64>,
+    pub network_partial: bool,
     pub threads: Option<f64>,
     pub time: Option<f64>,
     pub pid: Option<f64>,
@@ -298,8 +301,15 @@ impl RowMetrics {
         let mut private_bytes = 0u64;
         let mut memory_readings = 0;
         let mut gpu = Some(0.);
+        let mut network = None;
+        let mut missing_network = false;
         for &i in members {
             let process = &records[i];
+            if let Some(rate) = process.network_rate {
+                *network.get_or_insert(0.) += rate;
+            } else {
+                missing_network = true;
+            }
             gpu = gpu.zip(process.gpu).map(|(sum, value)| sum + value);
             if let Some(bytes) = process.private_resident {
                 private_bytes += bytes;
@@ -325,6 +335,8 @@ impl RowMetrics {
             memory: (memory_readings > 0).then_some(private_bytes as f64),
             memory_partial: memory_readings > 0 && memory_readings < members.len(),
             disk: io_valid.then_some(disk),
+            network,
+            network_partial: network.is_some() && missing_network,
             threads: threads_known.then_some(threads),
             time: valid.then_some(time),
             pid: Some(f64::from(records[members[0]].raw.pid)),
@@ -778,6 +790,7 @@ impl State {
             "gpu" => row.metrics.gpu,
             "memory" => row.metrics.memory,
             "disk" => row.metrics.disk,
+            "network" => row.metrics.network,
             "time" => row.metrics.time,
             "threads" => row.metrics.threads,
             "ppid" | "start" | "nice" => {
@@ -839,6 +852,11 @@ impl State {
                     format_bytes(number, self.prefs.binary, row.metrics.memory_partial)
                 }
             }
+            "network" if self.page == 2 => bytes(number, self.prefs.binary),
+            "network" => format!(
+                "{}/s",
+                format_bytes(number, self.prefs.binary, row.metrics.network_partial)
+            ),
             "disk" => format!("{}/s", bytes(number, self.prefs.binary)),
             "time" => duration(number),
             _ => format!("{number:0.0}"),
@@ -900,7 +918,15 @@ impl State {
             }
             if matches!(
                 self.sort.as_str(),
-                "cpu" | "gpu" | "memory" | "disk" | "status" | "threads" | "time" | "nice"
+                "cpu"
+                    | "gpu"
+                    | "memory"
+                    | "disk"
+                    | "network"
+                    | "status"
+                    | "threads"
+                    | "time"
+                    | "nice"
             ) {
                 self.sort_rows();
             }
@@ -957,6 +983,7 @@ impl State {
                         ..Default::default()
                     };
                     r.metrics.time = Some(h.cpu);
+                    r.metrics.network = h.network.map(|n| n as f64);
                     rows.push(r);
                 }
             }
@@ -1124,6 +1151,7 @@ pub fn workers(shared: Arc<Feed>) {
     let samples = shared.clone();
     std::thread::spawn(move || {
         let mut sampler = Sampler::default();
+        let mut network = ProcessNetwork::default();
         let mut temperature_sensors = None;
         let mut last_start: Option<Instant> = None;
         let mut state = samples.data.lock().unwrap();
@@ -1135,9 +1163,13 @@ pub fn workers(shared: Arc<Feed>) {
             }
             let speed = state.speed;
             let interval = refresh_interval(speed);
+            if speed == 0 {
+                network = Default::default();
+            }
             let next = interval.and_then(|d| last_start.map(|t| t + d));
             if std::mem::take(&mut state.reset_sample) {
                 sampler.reset();
+                network = Default::default();
             }
             if state.refresh || next.is_some_and(|t| Instant::now() >= t) {
                 state.refresh = false;
@@ -1154,6 +1186,11 @@ pub fn workers(shared: Arc<Feed>) {
                 drop(state);
                 let start = Instant::now();
                 let mut sample = sampler.sample_metrics(with_threads, memory, process_gpu_visible);
+                if speed == 0 {
+                    ProcessNetwork::sample_once(&mut sample.processes);
+                } else {
+                    network.sample(&mut sample.processes);
+                }
                 if performance {
                     let sensors = temperature_sensors.get_or_insert_with(|| {
                         TemperatureSensors::open(&cstr(&sample.system.raw.brand))
@@ -1361,7 +1398,7 @@ mod tests {
         feed.data.lock().unwrap().refresh = true;
         feed.wake.notify_all();
         let manual = next_sample(feed);
-        assert!(!manual.processes.is_empty());
+        assert!(manual.processes.iter().any(|p| p.network_rate.is_some()));
         assert!(manual.system.elapsed > 0.);
         assert!(feed.data.lock().unwrap().services.is_none());
         feed.set_speed(2);
@@ -1471,10 +1508,47 @@ mod tests {
     }
 
     #[test]
+    fn network_shows_group_rates_and_cumulative_history_bytes() {
+        let mut state = State::new();
+        state.prefs.binary = false;
+        state.set_page(0);
+        let mut records = fixture_processes();
+        records[0].network_rate = Some(2500.);
+        records[1].network_rate = Some(1500.);
+        state.records = records;
+        let group = state.process_row(vec![0, 1], "group".into(), "Editor".into(), true);
+        assert_eq!(state.row_value(&group, "network"), "4.0 KB/s");
+        let partial = state.process_row(vec![0, 2], "partial".into(), "Partial".into(), true);
+        assert_eq!(state.row_value(&partial, "network"), "≥ 2.5 KB/s");
+        let idle = state.process_row(vec![2], "p".into(), "Other".into(), false);
+        assert_eq!(state.row_value(&idle, "network"), "–");
+        state.history.ingest(&state.records, 0.5);
+        state.records[0].network_bytes = 9000;
+        state.history.ingest(&state.records, 0.5);
+        state.history.ingest(&state.records, 0.5);
+        state.set_page(2);
+        let history = state
+            .rows
+            .iter()
+            .find(|r| r.id == "/Applications/Editor.app")
+            .unwrap();
+        assert_eq!(state.row_value(history, "network"), "9.0 KB");
+        state.history = Default::default();
+        state.history.ingest(&state.records, 0.5);
+        assert_eq!(
+            state.history.entries["/Applications/Editor.app"].network,
+            Some(0)
+        );
+    }
+
+    #[test]
     fn retained_rows_match_rebuild_for_sorted_filtered_and_expanded_tables() {
         let records = fixture_processes();
         let mut next = records.clone();
         next[0].cpu = 0.;
+        next[0].network_rate = Some(1000.);
+        next[1].network_rate = Some(2500.);
+        next[2].network_rate = Some(9000.);
         next[0].gpu = Some(5.);
         next[1].gpu = Some(45.);
         next[2].gpu = Some(80.);
@@ -1486,6 +1560,8 @@ mod tests {
             (0, "name", "tester"),
             (0, "cpu", ""),
             (0, "gpu", ""),
+            (0, "network", ""),
+            (4, "network", ""),
             (4, "memory", "tester"),
             (5, "status", ""),
         ] {

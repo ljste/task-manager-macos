@@ -157,6 +157,8 @@ pub struct Process {
     pub private_resident: Option<u64>,
     pub cpu: f64,
     pub gpu: Option<f64>,
+    pub network_rate: Option<f64>,
+    pub network_bytes: u64,
     pub read: f64,
     pub write: f64,
 }
@@ -538,6 +540,8 @@ impl ProcessBatch<'_> {
         );
         let p = Process {
             gpu: None,
+            network_rate: None,
+            network_bytes: 0,
             private_resident: private.bytes,
             raw: ProcessStats {
                 arch: info.arch,
@@ -814,11 +818,13 @@ pub struct History {
     pub peak: u64,
     pub seconds: f64,
     pub disk: f64,
+    #[serde(default)]
+    pub network: Option<u64>,
 }
 #[derive(Default)]
 pub struct HistoryStore {
     pub entries: HashMap<String, History>,
-    last: HashMap<(i32, u64, u64), u64>,
+    last: HashMap<(i32, u64, u64), (u64, u64)>,
 }
 impl HistoryStore {
     pub fn ingest(&mut self, p: &[Process], dt: f64) {
@@ -838,9 +844,14 @@ impl HistoryStore {
                     ..Default::default()
                 })
             };
-            if let Some(old) = self.last.get(&p.raw.identity()) {
-                h.cpu += p.raw.cpu_ns.saturating_sub(*old) as f64 / 1e9;
+            let previous = self.last.get(&p.raw.identity()).copied();
+            if let Some((old, _)) = previous {
+                h.cpu += p.raw.cpu_ns.saturating_sub(old) as f64 / 1e9;
                 h.disk += (p.read + p.write) * dt;
+            }
+            if p.network_rate.is_some() {
+                let delta = previous.map_or(0, |(_, bytes)| p.network_bytes.saturating_sub(bytes));
+                h.network = Some(h.network.unwrap_or_default().saturating_add(delta));
             }
             h.peak = h.peak.max(p.raw.memory);
             if seen.insert(path) {
@@ -851,7 +862,7 @@ impl HistoryStore {
         self.last.extend(
             p.iter()
                 .filter(|p| p.raw.valid != 0)
-                .map(|p| (p.raw.identity(), p.raw.cpu_ns)),
+                .map(|p| (p.raw.identity(), (p.raw.cpu_ns, p.network_bytes))),
         );
         if self.entries.len() > 5000 {
             let mut values: Vec<_> = self.entries.drain().collect();
@@ -1156,6 +1167,8 @@ mod regression_tests {
         Process {
             private_resident: None,
             gpu: None,
+            network_rate: None,
+            network_bytes: 0,
             raw,
             info: Arc::new(ProcessInfo {
                 uuid: [0; 16],
