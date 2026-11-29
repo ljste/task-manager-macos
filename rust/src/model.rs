@@ -853,7 +853,11 @@ pub fn group_processes(p: &[Process]) -> Vec<(String, String, Vec<usize>)> {
     }
     groups.into_iter().map(|(k, (n, v))| (k, n, v)).collect()
 }
-pub fn bytes(mut v: f64, binary: bool) -> String {
+pub fn bytes(v: f64, binary: bool) -> String {
+    format_bytes(v, binary, false)
+}
+
+pub fn format_bytes(mut v: f64, binary: bool, lower_bound: bool) -> String {
     let units = if binary {
         ["B", "KiB", "MiB", "GiB", "TiB"]
     } else {
@@ -865,11 +869,13 @@ pub fn bytes(mut v: f64, binary: bool) -> String {
         v /= base;
         i += 1
     }
-    if i == 0 {
-        format!("{v:0.0} {}", units[i])
-    } else {
-        format!("{v:0.1} {}", units[i])
+    let prefix = if lower_bound { "≥ " } else { "" };
+    let digits = usize::from(i != 0);
+    if lower_bound {
+        let scale = if digits == 0 { 1. } else { 10. };
+        v = (v * scale).floor() / scale;
     }
+    format!("{prefix}{v:.digits$} {}", units[i])
 }
 pub fn duration(v: f64) -> String {
     let s = v.max(0.0) as u64;

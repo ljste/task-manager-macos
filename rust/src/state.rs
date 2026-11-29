@@ -282,6 +282,7 @@ pub struct RowMetrics {
     pub cpu: Option<f64>,
     pub gpu: Option<f64>,
     pub memory: Option<f64>,
+    pub memory_partial: bool,
     pub disk: Option<f64>,
     pub threads: Option<f64>,
     pub time: Option<f64>,
@@ -294,14 +295,16 @@ impl RowMetrics {
         let mut io_valid = false;
         let mut threads_known = false;
         let (mut cpu, mut disk, mut threads, mut time) = (0., 0., 0., 0.);
-        let mut private_bytes = Some(0u64);
+        let mut private_bytes = 0u64;
+        let mut memory_readings = 0;
         let mut gpu = Some(0.);
         for &i in members {
             let process = &records[i];
             gpu = gpu.zip(process.gpu).map(|(sum, value)| sum + value);
-            private_bytes = private_bytes
-                .zip(process.private_resident)
-                .map(|(sum, bytes)| sum + bytes);
+            if let Some(bytes) = process.private_resident {
+                private_bytes += bytes;
+                memory_readings += 1;
+            }
             if process.raw.valid != 0 {
                 valid = true;
                 cpu += process.cpu;
@@ -319,7 +322,8 @@ impl RowMetrics {
         Self {
             cpu: valid.then_some(cpu),
             gpu: gpu.map(|sum| sum.min(100.)),
-            memory: private_bytes.map(|bytes| bytes as f64),
+            memory: (memory_readings > 0).then_some(private_bytes as f64),
+            memory_partial: memory_readings > 0 && memory_readings < members.len(),
             disk: io_valid.then_some(disk),
             threads: threads_known.then_some(threads),
             time: valid.then_some(time),
@@ -825,9 +829,14 @@ impl State {
             "cpu" | "gpu" => format!("{number:0.1}%"),
             "memory" => {
                 if self.memory_percent {
-                    format!("{:0.1}%", number / self.system.raw.ram.max(1) as f64 * 100.)
+                    let percent = number / self.system.raw.ram.max(1) as f64 * 100.;
+                    if row.metrics.memory_partial {
+                        format!("≥ {:.1}%", (percent * 10.).floor() / 10.)
+                    } else {
+                        format!("{percent:.1}%")
+                    }
                 } else {
-                    bytes(number, self.prefs.binary)
+                    format_bytes(number, self.prefs.binary, row.metrics.memory_partial)
                 }
             }
             "disk" => format!("{}/s", bytes(number, self.prefs.binary)),
@@ -1407,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_totals_and_percentages_require_private_readings_for_every_member() {
+    fn memory_groups_distinguish_complete_partial_and_unavailable_readings() {
         let mut records = fixture_processes();
         for (p, value) in records.iter_mut().zip([Some(1024), Some(0), None]) {
             p.raw.memory = 8192;
@@ -1423,8 +1432,16 @@ mod tests {
         };
         assert_eq!(state.row_value(&row(&[0, 1]), "memory"), "12.5%");
         assert_eq!(state.row_value(&row(&[1]), "memory"), "0.0%");
-        assert_eq!(state.row_value(&row(&[0, 2]), "memory"), "–");
+        let partial = row(&[0, 2]);
+        assert_eq!(state.row_value(&partial, "memory"), "≥ 12.5%");
+        assert_eq!(state.row_value(&row(&[1, 2]), "memory"), "≥ 0.0%");
         assert_eq!(state.row_value(&row(&[2]), "memory"), "–");
+        state.system.raw.ram = 6_000;
+        assert_eq!(state.row_value(&partial, "memory"), "≥ 17.0%");
+        state.memory_percent = false;
+        state.prefs.binary = true;
+        assert_eq!(state.row_value(&partial, "memory"), "≥ 1.0 KiB");
+        assert_eq!(format_bytes(1_099., false, true), "≥ 1.0 KB");
     }
 
     #[test]

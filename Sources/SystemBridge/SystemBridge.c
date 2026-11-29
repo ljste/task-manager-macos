@@ -109,8 +109,10 @@ int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64
    if (size == 0 && errno == EINVAL && cursor != 0) break;
    return errno == EPERM || errno == EACCES || errno == ESRCH ? 0 : -1;
   }
-  if (region.pri_address < cursor || !region.pri_size ||
+  if (region.pri_address < cursor ||
       region.pri_size > UINT64_MAX - region.pri_address) return -1;
+  // A zero-length entry beyond the cursor can mark a gap before the next mapping.
+  if (!region.pri_size && (region.pri_address == cursor || region.pri_private_pages_resident)) return -1;
   pages += region.pri_private_pages_resident;
   cursor = region.pri_address + region.pri_size;
  }
