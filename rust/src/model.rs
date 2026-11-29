@@ -349,6 +349,7 @@ pub struct Sampler {
     process_gpu: ProcessGpu,
     memory_worker: Option<private_memory::Worker>,
     memory_credit_seconds: f64,
+    last_protected_scan: Option<Instant>,
     memory_round: usize,
     pub memory_focus: Vec<i32>,
     previous: HashMap<(i32, u64, u64), Baseline>,
@@ -571,9 +572,15 @@ impl Sampler {
                         }
                     }
                 }
-                private_memory::ResultEvent::Done(spent) => {
+                private_memory::ResultEvent::Done {
+                    background_cost,
+                    sampled_report,
+                } => {
                     self.memory_credit_seconds -=
-                        spent.min(Duration::from_millis(50)).as_secs_f64();
+                        background_cost.min(Duration::from_millis(50)).as_secs_f64();
+                    if sampled_report {
+                        self.last_protected_scan = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -593,20 +600,30 @@ impl Sampler {
         self.memory_credit_seconds = (self.memory_credit_seconds
             + elapsed.min(4.) * BACKGROUND_SHARE)
             .min(4. * BACKGROUND_SHARE);
-        let worker = self
+        if self
             .memory_worker
-            .get_or_insert_with(private_memory::Worker::start);
-        if worker.busy {
+            .as_ref()
+            .is_some_and(|worker| worker.busy)
+        {
             return;
         }
 
         let full = mode == private_memory::MemoryRefresh::Full;
         let oldest_first = self.memory_round % 4 == 0;
-        let mut batch = private_memory::Batch::default();
+        let mut batch = private_memory::Batch {
+            resolve_denied: full || self.protected_scan_due(processes, now),
+            ..Default::default()
+        };
         let mut candidates = Vec::new();
         let mut focus = None;
         for (i, p) in processes.iter().enumerate() {
             let reading = self.previous[&p.raw.identity()].private;
+            if reading.source != private_memory::Source::Native {
+                if batch.resolve_denied {
+                    batch.protected.push(private_memory::Job::from(p));
+                }
+                continue;
+            }
             let focused = self.memory_focus.contains(&p.raw.pid);
             if full || reading.needs_first_read(now) {
                 batch.immediate.push(private_memory::Job::from(p));
@@ -636,16 +653,41 @@ impl Sampler {
             );
             self.memory_round = self.memory_round.wrapping_add(1);
         }
-        if batch.immediate.is_empty() && batch.background.is_empty() {
+        if batch.immediate.is_empty() && batch.background.is_empty() && batch.protected.is_empty() {
             return;
         }
-        worker.submit(batch);
+        self.memory_worker
+            .get_or_insert_with(private_memory::Worker::start)
+            .submit(batch);
         if full {
             self.collect_private_memory(true);
             for p in processes {
                 p.private_resident = self.previous[&p.raw.identity()].private.bytes;
             }
         }
+    }
+
+    fn protected_scan_due(&self, processes: &[Process], now: Instant) -> bool {
+        let Some(last) = self.last_protected_scan else {
+            return true;
+        };
+        let age = now.saturating_duration_since(last);
+        if age >= Duration::from_secs(120) {
+            return true;
+        }
+        if age < Duration::from_secs(15) {
+            return false;
+        }
+        processes.iter().any(|p| {
+            self.previous[&p.raw.identity()].private.source
+                == private_memory::Source::AwaitingReport
+                && (self.memory_focus.contains(&p.raw.pid)
+                    || !p.info.app.is_empty()
+                    || (p.raw.ppid > 1
+                        && processes.iter().any(|parent| {
+                            parent.raw.pid == p.raw.ppid && !parent.info.app.is_empty()
+                        })))
+        })
     }
 
     pub fn reset(&mut self) {
@@ -1004,6 +1046,7 @@ mod tests {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
+    use crate::private_memory::{MemoryRefresh, Source};
     use std::{
         io::{BufRead, BufReader, Write},
         process::{Command, Stdio},
@@ -1038,6 +1081,34 @@ mod regression_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(reading.is_some());
+    }
+
+    #[test]
+    fn newly_discovered_app_helpers_get_an_early_batched_report() {
+        let mut sampler = Sampler::default();
+        let mut records = sampler
+            .sample_metrics(false, MemoryRefresh::Hidden, false)
+            .processes;
+        let index = records
+            .iter()
+            .position(|p| p.raw.pid == std::process::id() as i32)
+            .unwrap();
+        let mut helper = records.swap_remove(index);
+        let mut parent = records.into_iter().find(|p| p.raw.pid > 1).unwrap();
+        helper.raw.ppid = parent.raw.pid;
+        Arc::make_mut(&mut helper.info).app.clear();
+        Arc::make_mut(&mut parent.info).app = "/Applications/Terminal.app".into();
+        let key = helper.raw.identity();
+        let records = [helper, parent];
+        sampler.previous.get_mut(&key).unwrap().private.source = Source::AwaitingReport;
+        let now = Instant::now();
+        assert!(sampler.protected_scan_due(&records, now));
+        sampler.last_protected_scan = Some(now);
+        assert!(!sampler.protected_scan_due(&records, now + Duration::from_secs(1)));
+        assert!(sampler.protected_scan_due(&records, now + Duration::from_secs(15)));
+        sampler.previous.get_mut(&key).unwrap().private.source = Source::Report;
+        assert!(!sampler.protected_scan_due(&records, now + Duration::from_secs(15)));
+        assert!(sampler.protected_scan_due(&records, now + Duration::from_secs(120)));
     }
 
     #[test]

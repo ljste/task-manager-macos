@@ -107,7 +107,8 @@ int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64
   if (size != sizeof(region)) {
    // XNU ends a region walk with EINVAL. Other failures invalidate the sample.
    if (size == 0 && errno == EINVAL && cursor != 0) break;
-   return errno == EPERM || errno == EACCES || errno == ESRCH ? 0 : -1;
+   if (errno == EPERM || errno == EACCES) return -2;
+   return errno == ESRCH ? 0 : -1;
   }
   if (region.pri_address < cursor ||
       region.pri_size > UINT64_MAX - region.pri_address) return -1;
@@ -117,10 +118,26 @@ int tm_private_resident(int pid, uint64_t start_sec, uint64_t start_usec, uint64
   cursor = region.pri_address + region.pri_size;
  }
  struct proc_bsdinfo bsd;
- if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd) ||
-     bsd.pbi_start_tvsec != start_sec || bsd.pbi_start_tvusec != start_usec) return 0;
+ errno = 0;
+ if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, sizeof(bsd)) != sizeof(bsd))
+  return errno == EPERM || errno == EACCES ? -2 : 0;
+ if (bsd.pbi_start_tvsec != start_sec || bsd.pbi_start_tvusec != start_usec) return 0;
  *bytes = pages * (uint64_t)vm_kernel_page_size;
  return 1;
+}
+
+static int listed_process(int pid, struct kinfo_proc *current) {
+ int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+ size_t size = sizeof(*current);
+ return sysctl(mib, 4, current, &size, NULL, 0) == 0 && size == sizeof(*current) &&
+        current->kp_proc.p_pid == pid;
+}
+
+int tm_matches_process(int pid, int uid, uint64_t start_sec, uint64_t start_usec) {
+ struct kinfo_proc current;
+ return listed_process(pid, &current) && current.kp_eproc.e_ucred.cr_uid == (uid_t)uid &&
+        (uint64_t)current.kp_proc.p_starttime.tv_sec == start_sec &&
+        (uint64_t)current.kp_proc.p_starttime.tv_usec == start_usec;
 }
 
 int tm_read_process(int pid, TMProcess *p) {
@@ -140,10 +157,8 @@ int tm_read_process(int pid, TMProcess *p) {
   read_task_stats(p, &all.ptinfo);
   p->arch = tm_process_image(pid, p->path, sizeof(p->path));
  } else {
-  int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
   struct kinfo_proc current;
-  size_t size = sizeof(current);
-  if (sysctl(mib, 4, &current, &size, NULL, 0) || size != sizeof(current)) return 0;
+  if (!listed_process(pid, &current)) return 0;
   listed_identity(&current, p);
   if (!tm_sample_image(p, p->path, sizeof(p->path), p->name, &p->arch)) return 0;
  }
